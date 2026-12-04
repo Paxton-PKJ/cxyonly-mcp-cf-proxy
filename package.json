@@ -1,0 +1,20 @@
+{
+	"name": "cxyonly-mcp-cf-proxy",
+	"version": "0.1.0",
+	"description": "Cloudflare Workers OAuth 2.1 + DCR gateway that bridges loopback-only OAuth MCP servers (such as cxyonly.fans/mcp) to Gemini Web and cloud AI clients.",
+	"license": "MIT",
+	"type": "module",
+	"scripts": {
+		"dev": "cf dev",
+		"build": "cf build",
+		"deploy": "cf deploy",
+		"login": "node scripts/login.mjs",
+		"typecheck": "cf workers types && tsc"
+	},
+	"devDependencies": {
+		"@cloudflare/vite-plugin": "beta",
+		"cf": "^1.0.0-beta.21",
+		"typescript": "^7.0.2",
+		"vite": "^8.3.0"
+	}
+}
