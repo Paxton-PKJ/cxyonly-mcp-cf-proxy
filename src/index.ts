@@ -663,7 +663,11 @@ async function handleMcp(request: Request, url: URL, envVars: WorkerEnv): Promis
 	if (!proxyToken) {
 		return unauthorized("Empty Bearer token");
 	}
-	const tokenRecord = await envVars.KV.get(`proxy_access_${await sha256Hex(proxyToken)}`);
+	const isStaticPasscode =
+		Boolean(envVars.PROXY_PASSCODE) && (await timingSafeEqual(proxyToken, envVars.PROXY_PASSCODE));
+	const tokenRecord = isStaticPasscode
+		? true
+		: Boolean(await envVars.KV.get(`proxy_access_${await sha256Hex(proxyToken)}`));
 	if (!tokenRecord) {
 		return unauthorized("Token expired or invalid");
 	}

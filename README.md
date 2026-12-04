@@ -112,6 +112,24 @@ npm run login
    ```
 3. 在弹出的**“MCP 中转授权”**页面输入第 3 步设置的 `PROXY_PASSCODE` 并确认，即可完成关联。
 
+### （可选）在本地 CLI / IDE 中直接通过静态 Bearer 连接
+
+支持标准 HTTP Header 的本地客户端（如 Antigravity `mcp_config.json`）也可以跳过 OAuth 交互，直接将 `PROXY_PASSCODE` 作为 `Authorization: Bearer <PROXY_PASSCODE>` 请求头使用：
+
+```json
+{
+  "mcpServers": {
+    "cxy-math-mcp": {
+      "type": "http",
+      "url": "https://<你的域名>/mcp",
+      "headers": {
+        "Authorization": "Bearer <你的 PROXY_PASSCODE>"
+      }
+    }
+  }
+}
+```
+
 ---
 
 ## 安全说明
