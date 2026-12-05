@@ -14,6 +14,8 @@ try {
 
 const workerName = process.env.WORKER_NAME?.trim() || "cxyonly-mcp-proxy";
 const kvNamespaceId = process.env.KV_NAMESPACE_ID?.trim() || "00000000000000000000000000000000";
+const d1DatabaseId = process.env.D1_DATABASE_ID?.trim();
+const d1DatabaseName = process.env.D1_DATABASE_NAME?.trim() || "cxy-math-mcp-db";
 const customDomain = process.env.CUSTOM_DOMAIN?.trim();
 const upstreamMcpUrl = process.env.UPSTREAM_MCP_URL?.trim() || "https://cxyonly.fans/mcp";
 const upstreamTokenUrl = process.env.UPSTREAM_TOKEN_URL?.trim() || "https://cxyonly.fans/api/oauth/token";
@@ -33,6 +35,7 @@ export default defineConfig({
 		entrypoint,
 		env: {
 			KV: bindings.kv({ id: kvNamespaceId }),
+			...(d1DatabaseId ? { DB: bindings.d1({ id: d1DatabaseId, name: d1DatabaseName }) } : {}),
 			PROXY_PASSCODE: bindings.secret(),
 			UPSTREAM_MCP_URL: bindings.text(upstreamMcpUrl),
 			UPSTREAM_TOKEN_URL: bindings.text(upstreamTokenUrl),

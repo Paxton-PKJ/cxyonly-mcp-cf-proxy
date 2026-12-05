@@ -8,6 +8,7 @@
 		"dev": "cf dev",
 		"build": "cf build",
 		"deploy": "cf deploy",
+		"db:init": "node scripts/init-db.mjs",
 		"login": "node scripts/login.mjs",
 		"typecheck": "cf workers types && tsc"
 	},

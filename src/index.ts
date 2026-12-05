@@ -1,7 +1,15 @@
 import { env } from "cloudflare:workers";
+import {
+	buildCachedJsonRpcBody,
+	classifyMcpRequest,
+	getStaticCacheStats,
+	lookupStaticCache,
+	storeStaticCache,
+} from "./cache.ts";
 
 interface WorkerEnv {
 	KV: KVNamespace;
+	DB?: D1Database;
 	PROXY_PASSCODE: string;
 	UPSTREAM_MCP_URL: string;
 	UPSTREAM_TOKEN_URL: string;
@@ -54,7 +62,7 @@ function corsHeaders(extra?: Record<string, string>): Headers {
 		"Access-Control-Allow-Origin": "*",
 		"Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
 		"Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID",
-		"Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
+		"Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate, Retry-After, X-Mcp-Cache",
 	});
 	if (extra) {
 		for (const [k, v] of Object.entries(extra)) {
@@ -645,7 +653,35 @@ async function forwardMcpRequest(
 	});
 }
 
-async function handleMcp(request: Request, url: URL, envVars: WorkerEnv): Promise<Response> {
+async function verifyBearerAuth(request: Request, envVars: WorkerEnv): Promise<
+	| { ok: true }
+	| { ok: false; reason: string }
+> {
+	const authHeader = request.headers.get("authorization");
+	if (!authHeader?.startsWith("Bearer ")) {
+		return { ok: false, reason: "Authentication required" };
+	}
+	const proxyToken = authHeader.slice(7).trim();
+	if (!proxyToken) {
+		return { ok: false, reason: "Empty Bearer token" };
+	}
+	const isStaticPasscode =
+		Boolean(envVars.PROXY_PASSCODE) && (await timingSafeEqual(proxyToken, envVars.PROXY_PASSCODE));
+	const tokenValid = isStaticPasscode
+		? true
+		: Boolean(await envVars.KV.get(`proxy_access_${await sha256Hex(proxyToken)}`));
+	if (!tokenValid) {
+		return { ok: false, reason: "Token expired or invalid" };
+	}
+	return { ok: true };
+}
+
+async function handleMcp(
+	request: Request,
+	url: URL,
+	envVars: WorkerEnv,
+	ctx: ExecutionContext,
+): Promise<Response> {
 	const unauthorized = (desc: string) =>
 		jsonResponse(
 			{ error: "invalid_token", error_description: desc },
@@ -655,21 +691,9 @@ async function handleMcp(request: Request, url: URL, envVars: WorkerEnv): Promis
 			},
 		);
 
-	const authHeader = request.headers.get("authorization");
-	if (!authHeader?.startsWith("Bearer ")) {
-		return unauthorized("Authentication required");
-	}
-	const proxyToken = authHeader.slice(7).trim();
-	if (!proxyToken) {
-		return unauthorized("Empty Bearer token");
-	}
-	const isStaticPasscode =
-		Boolean(envVars.PROXY_PASSCODE) && (await timingSafeEqual(proxyToken, envVars.PROXY_PASSCODE));
-	const tokenRecord = isStaticPasscode
-		? true
-		: Boolean(await envVars.KV.get(`proxy_access_${await sha256Hex(proxyToken)}`));
-	if (!tokenRecord) {
-		return unauthorized("Token expired or invalid");
+	const auth = await verifyBearerAuth(request, envVars);
+	if (!auth.ok) {
+		return unauthorized(auth.reason);
 	}
 
 	const bodyBytes =
@@ -677,10 +701,37 @@ async function handleMcp(request: Request, url: URL, envVars: WorkerEnv): Promis
 			? await request.arrayBuffer()
 			: null;
 
+	const db = envVars.DB;
+	const cacheSpec = db && request.method === "POST" ? classifyMcpRequest(bodyBytes) : { cacheable: false as const };
+	const cachedLookup = cacheSpec.cacheable && db ? await lookupStaticCache(db, cacheSpec) : null;
+
+	if (cacheSpec.cacheable && cachedLookup?.status === "hit" && cachedLookup.resultJson !== undefined) {
+		const hitHeaders = corsHeaders({
+			"Content-Type": "application/json",
+			"Cache-Control": "no-cache, no-transform",
+			"X-Mcp-Cache": "HIT",
+		});
+		return new Response(buildCachedJsonRpcBody(cacheSpec.rpcId, cachedLookup.resultJson), {
+			status: 200,
+			headers: hitHeaders,
+		});
+	}
+
 	let upstream: UpstreamTokenRecord;
 	try {
 		upstream = await getValidUpstreamToken(envVars, false);
 	} catch (err) {
+		if (cacheSpec.cacheable && cachedLookup?.resultJson !== undefined) {
+			const staleHeaders = corsHeaders({
+				"Content-Type": "application/json",
+				"Cache-Control": "no-cache, no-transform",
+				"X-Mcp-Cache": "STALE",
+			});
+			return new Response(buildCachedJsonRpcBody(cacheSpec.rpcId, cachedLookup.resultJson), {
+				status: 200,
+				headers: staleHeaders,
+			});
+		}
 		return jsonResponse(
 			{ error: "upstream_not_ready", error_description: err instanceof Error ? err.message : String(err) },
 			503,
@@ -701,11 +752,62 @@ async function handleMcp(request: Request, url: URL, envVars: WorkerEnv): Promis
 		}
 	}
 
+	if (
+		cacheSpec.cacheable &&
+		(upstreamRes.status === 429 || upstreamRes.status >= 500) &&
+		cachedLookup?.resultJson !== undefined
+	) {
+		await upstreamRes.body?.cancel();
+		const staleHeaders = corsHeaders({
+			"Content-Type": "application/json",
+			"Cache-Control": "no-cache, no-transform",
+			"X-Mcp-Cache": "STALE",
+		});
+		return new Response(buildCachedJsonRpcBody(cacheSpec.rpcId, cachedLookup.resultJson), {
+			status: 200,
+			headers: staleHeaders,
+		});
+	}
+
 	const outHeaders = corsHeaders();
-	for (const headerName of ["content-type", "mcp-session-id", "cache-control", "www-authenticate"]) {
+	for (const headerName of ["content-type", "mcp-session-id", "cache-control", "www-authenticate", "retry-after"]) {
 		const val = upstreamRes.headers.get(headerName);
 		if (val) outHeaders.set(headerName, val);
 	}
+
+	if (
+		cacheSpec.cacheable &&
+		db &&
+		upstreamRes.status === 200 &&
+		(upstreamRes.headers.get("content-type") || "").includes("application/json")
+	) {
+		const upstreamText = await upstreamRes.text();
+		outHeaders.set("X-Mcp-Cache", "MISS");
+		try {
+			const parsedRpc = JSON.parse(upstreamText) as {
+				error?: unknown;
+				result?: Record<string, unknown>;
+			};
+			if (
+				parsedRpc &&
+				!("error" in parsedRpc) &&
+				parsedRpc.result &&
+				typeof parsedRpc.result === "object" &&
+				parsedRpc.result.isError !== true
+			) {
+				ctx.waitUntil(storeStaticCache(db, cacheSpec, parsedRpc.result));
+			}
+		} catch {
+			// Ignore non-JSON or malformed payload; still return raw upstream response transparently
+		}
+		return new Response(upstreamText, {
+			status: upstreamRes.status,
+			statusText: upstreamRes.statusText,
+			headers: outHeaders,
+		});
+	}
+
+	outHeaders.set("X-Mcp-Cache", "BYPASS");
 	return new Response(upstreamRes.body, {
 		status: upstreamRes.status,
 		statusText: upstreamRes.statusText,
@@ -753,11 +855,22 @@ export default {
 				service: "cxy-math-mcp-proxy",
 				mcp_endpoint: `${url.origin}/mcp`,
 				upstream_configured: upstreamConfigured,
+				d1_cache_enabled: Boolean(envVars.DB),
 			});
 		}
 
 		let res: Response;
-		if (
+		if (path === "/cache/stats" && request.method === "GET") {
+			const auth = await verifyBearerAuth(request, envVars);
+			if (!auth.ok) {
+				res = oauthError("invalid_token", auth.reason, 401);
+			} else if (!envVars.DB) {
+				res = jsonResponse({ d1_cache_enabled: false });
+			} else {
+				const stats = await getStaticCacheStats(envVars.DB);
+				res = jsonResponse({ d1_cache_enabled: true, stats });
+			}
+		} else if (
 			(path === "/.well-known/oauth-protected-resource" ||
 				path === "/.well-known/oauth-protected-resource/mcp") &&
 			request.method === "GET"
@@ -795,7 +908,7 @@ export default {
 		} else if (path === "/oauth/revoke" && request.method === "POST") {
 			res = await handleRevoke(request, envVars);
 		} else if (path === "/mcp") {
-			res = await handleMcp(request, url, envVars);
+			res = await handleMcp(request, url, envVars, ctx);
 		} else {
 			res = jsonResponse({ error: "not_found" }, 404);
 		}

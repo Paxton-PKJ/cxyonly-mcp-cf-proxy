@@ -1,6 +1,6 @@
 # cxyonly-mcp-cf-proxy
 
-基于 **Cloudflare Workers + KV** 的轻量级 **OAuth 2.1（含动态客户端注册 DCR）+ Streamable HTTP** 中转代理，用于将仅允许本地回环（`127.0.0.1` / `localhost`）OAuth 回调的远程 MCP 服务（如大观园 `https://cxyonly.fans/mcp`）安全接入 **网页端 Gemini (`gemini.google.com`)**、Claude Web、ChatGPT Connectors 等云端 AI 客户端。
+基于 **Cloudflare Workers + KV + D1（边缘 SQLite）** 的轻量级 **OAuth 2.1（含动态客户端注册 DCR）+ Streamable HTTP** 中转与加速网关，用于将仅允许本地回环（`127.0.0.1` / `localhost`）OAuth 回调的远程 MCP 服务（如大观园 `https://cxyonly.fans/mcp`）安全接入 **网页端 Gemini (`gemini.google.com`)**、Claude Web 等云端与本地 AI 客户端，并自动对查过的题目、解析、配图与讲义进行无损边缘缓存。
 
 ---
 
@@ -38,7 +38,11 @@
   - 支持 PKCE `S256`、`client_secret_post` / `client_secret_basic` / `none` 客户端认证，以及 RFC 9207 `iss` 回调防重放校验。
 - **口令门禁保护个人数据**：在 `/oauth/authorize` 提供响应式授权确认页，必须输入你设置的 `PROXY_PASSCODE`（常量时间比对）才能签发代理 Token，防止公网扫描或未授权绑定。
 - **全自动无感续期**：上游 `access_token` 临近过期（提前 2 分钟）或意外返回 `401` 时，自动使用 KV 中的 `refresh_token` 刷新并回写 KV。
-- **零服务器运维**：完全运行在 Cloudflare Workers 免费额度内，无需自备 VPS。
+- **Cloudflare D1 动静分离无损缓存（可选，强烈推荐）**：
+  - 自动将所有纯静态公开内容（`question_get` 单题完整文档与解析、`learning_question_image_read` `asset://sha256/*` 题目配图、`question_search` 搜索摘要、题单目录树与知识讲义 `learning_knowledge_*`）以 Gzip 无损压缩落盘到 Cloudflare D1 SQLite（单题压缩后仅 ~1.2 KB，5GB 免费空间可容纳数十万题）。
+  - 缓存命中时直接在 Cloudflare 边缘返回（`X-Mcp-Cache: HIT`，响应从 1.5–2s 降至 ~250ms），不消耗上游“500 题 / 10 分钟”滚动读取配额；上游触发 `429` 或波动时自动使用历史缓存降级兜底（`STALE`）。
+  - 所有个人动态学习记录（收藏、错题、掌握度、个人笔记、练习时间线、复习计划及写操作）严格直通上游（`X-Mcp-Cache: BYPASS`），绝不污染个人状态。
+- **零服务器运维**：完全运行在 Cloudflare Workers + KV + D1 免费额度内，无需自备 VPS。
 
 ---
 
@@ -61,13 +65,14 @@ cd cxyonly-mcp-cf-proxy
 npm install
 ```
 
-### 2. 创建 Cloudflare KV 命名空间并配置 `.env`
+### 2. 创建 Cloudflare KV 与 D1 数据库并配置 `.env`
 
 ```bash
 cf kv namespaces create --title "cxyonly-mcp-kv"
+cf d1 create --name cxy-math-mcp-db --primary-location-hint apac
 ```
 
-复制 `.env.example` 为 `.env`，填入输出的 KV `id` 以及你的自定义域名（可选，留空则使用默认 `*.workers.dev`）：
+复制 `.env.example` 为 `.env`，填入输出的 KV `id`、D1 `uuid`（可选，不填则仅做无缓存透明转发）以及你的自定义域名（可选，留空则使用默认 `*.workers.dev`）：
 
 ```bash
 cp .env.example .env
@@ -76,9 +81,17 @@ cp .env.example .env
 ```ini
 WORKER_NAME=cxyonly-mcp-proxy
 KV_NAMESPACE_ID=你的_KV_NAMESPACE_ID
+D1_DATABASE_ID=你的_D1_DATABASE_UUID
+D1_DATABASE_NAME=cxy-math-mcp-db
 CUSTOM_DOMAIN=mcp.yourdomain.com
 UPSTREAM_MCP_URL=https://cxyonly.fans/mcp
 UPSTREAM_TOKEN_URL=https://cxyonly.fans/api/oauth/token
+```
+
+若配置了 `D1_DATABASE_ID`，执行一次表结构初始化（Worker 运行时也会幂等兜底建表）：
+
+```bash
+npm run db:init
 ```
 
 ### 3. 设置代理授权口令并部署 Worker
